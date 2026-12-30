@@ -1,16 +1,43 @@
-# React + Vite
+# SAVESPOT Frontend (`frontend/smartpark`)
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Active React + Vite + Three.js web application for the SAVESPOT Smart Parking & Vehicle Management Platform.
 
-Currently, two official plugins are available:
+## Prerequisites
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **Node.js 20+** and **npm**
+- Running SAVESPOT Spring Boot backend (local `http://localhost:4040` or a deployed backend URL)
 
-## React Compiler
+## Local Setup
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+1. Install dependencies cleanly:
+   ```bash
+   npm ci
+   ```
+2. Configure environment variables if needed (see [`.env.example`](./.env.example)):
+   - In local development (`npm run dev`), missing `VITE_API_URL` falls back to `http://localhost:4040`.
+   - For production builds (`npm run build`), `VITE_API_URL` is **required**—set it to your actual backend URL (for example via `.env.production` or Vercel Environment Variables).
+3. Start the development server (`http://localhost:5173`):
+   ```bash
+   npm run dev
+   ```
 
-## Expanding the Oxlint configuration
+## Scripts & Verification
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+```bash
+# Lint source files (Oxlint)
+npm run lint
+
+# Run frontend unit tests (Node built-in test runner)
+node --test test-frontend-p0a.test.js test-parking-timer.test.js
+
+# Build production bundle into dist/
+npm run build
+
+# Preview production build locally
+npm run preview
+```
+
+## Notes
+
+- Client-side SPA routes (`/`, `/login`, `/signup`, `/parking`, `/active`, `/checkout/:sessionId`, `/vehicles`, `/history`, `/profile`) are supported in production via [`vercel.json`](./vercel.json).
+- Checkout payment selection (`UPI`, `CARD`, `CASH`) triggers backend billing simulation (`PAY-*` reference generation) and does not integrate a real payment gateway.
