@@ -33,6 +33,9 @@ class CorsAndSignupIntegrationTest {
     private static final String DEPLOYED_FRONTEND =
         "https://smart-parking-frontend-final.onrender.com";
 
+    private static final String VERCEL_FRONTEND =
+        "https://savethespot.vercel.app";
+
     private static final String UNKNOWN_ORIGIN =
         "https://evil.example.com";
 
@@ -125,5 +128,67 @@ class CorsAndSignupIntegrationTest {
                     }
                     """))
             .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void preflightFromVercelFrontendIsAllowed() throws Exception {
+        mockMvc.perform(options("/api/auth/login")
+                .header(HttpHeaders.ORIGIN, VERCEL_FRONTEND)
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS,
+                    "Authorization,Content-Type,Accept"))
+            .andExpect(status().isOk())
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, VERCEL_FRONTEND))
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS,
+                containsString("POST")))
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS,
+                containsString("Authorization")))
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS,
+                containsString("Content-Type")))
+            .andExpect(header().doesNotExist(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS));
+
+        mockMvc.perform(options("/api/vehicles")
+                .header(HttpHeaders.ORIGIN, VERCEL_FRONTEND)
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS,
+                    "Authorization,Content-Type"))
+            .andExpect(status().isOk())
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, VERCEL_FRONTEND));
+    }
+
+    @Test
+    void signupAndLoginFromVercelFrontendReturnCorsHeaders() throws Exception {
+        mockMvc.perform(post("/api/auth/signup")
+                .header(HttpHeaders.ORIGIN, VERCEL_FRONTEND)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "name": "Vercel Tester",
+                      "email": "vercel.test@example.com",
+                      "password": "TestPass123"
+                    }
+                    """))
+            .andExpect(status().isCreated())
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, VERCEL_FRONTEND));
+
+        mockMvc.perform(post("/api/auth/login")
+                .header(HttpHeaders.ORIGIN, VERCEL_FRONTEND)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "email": "vercel.test@example.com",
+                      "password": "TestPass123"
+                    }
+                    """))
+            .andExpect(status().isOk())
+            .andExpect(header().string(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, VERCEL_FRONTEND));
     }
 }

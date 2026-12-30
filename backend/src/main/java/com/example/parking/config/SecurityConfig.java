@@ -1,8 +1,12 @@
 
 package com.example.parking.config;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -22,10 +26,22 @@ import com.example.parking.security.JwtAuthenticationFilter;
 @Configuration
 public class SecurityConfig {
 
-    private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private static final List<String> DEFAULT_ALLOWED_ORIGINS = List.of(
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://smart-parking-frontend-npfl.onrender.com",
+        "https://smart-parking-frontend-final.onrender.com",
+        "https://savethespot.vercel.app"
+    );
 
-    public SecurityConfig(JwtAuthenticationFilter jwtAuthenticationFilter) {
+    private final JwtAuthenticationFilter jwtAuthenticationFilter;
+    private final String extraAllowedOrigins;
+
+    public SecurityConfig(
+            JwtAuthenticationFilter jwtAuthenticationFilter,
+            @Value("${CORS_ALLOWED_ORIGINS:}") String extraAllowedOrigins) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
+        this.extraAllowedOrigins = extraAllowedOrigins;
     }
 
     @Bean
@@ -90,12 +106,7 @@ public class SecurityConfig {
 
         CorsConfiguration config = new CorsConfiguration();
 
-        config.setAllowedOrigins(List.of(
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "https://smart-parking-frontend-npfl.onrender.com",
-            "https://smart-parking-frontend-final.onrender.com"
-        ));
+        config.setAllowedOrigins(buildAllowedOrigins());
 
         config.setAllowedMethods(List.of(
             "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"
@@ -122,5 +133,18 @@ public class SecurityConfig {
         source.registerCorsConfiguration("/**", config);
 
         return source;
+    }
+
+    private List<String> buildAllowedOrigins() {
+        Set<String> origins = new LinkedHashSet<>(DEFAULT_ALLOWED_ORIGINS);
+        if (extraAllowedOrigins != null && !extraAllowedOrigins.isBlank()) {
+            for (String raw : extraAllowedOrigins.split(",")) {
+                String trimmed = raw.trim().replaceAll("/+$", "");
+                if (!trimmed.isEmpty() && !"*".equals(trimmed)) {
+                    origins.add(trimmed);
+                }
+            }
+        }
+        return new ArrayList<>(origins);
     }
 }
