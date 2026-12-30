@@ -139,3 +139,19 @@ export function findCompatibleBay(grouped, vehicleType, level = 'ANY') {
   }
   return null;
 }
+
+/* Keeps currentSelectedId if it is an AVAILABLE bay on levelSlots;
+ * otherwise returns the first AVAILABLE bay's id (or null if none). */
+export function resolveLevelSelectedSlotId(levelSlots, currentSelectedId) {
+  const available = (levelSlots ?? []).filter(
+    (s) => s && normalizeStatus(s.status) === 'AVAILABLE',
+  );
+  if (
+    currentSelectedId !== null &&
+    currentSelectedId !== undefined &&
+    available.some((s) => s.id === currentSelectedId)
+  ) {
+    return currentSelectedId;
+  }
+  return available[0]?.id ?? null;
+}

@@ -1,10 +1,13 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { getToken } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import Button from '../components/Button';
+import LoadingState from '../components/LoadingState';
+import { validateSignupPassword } from '../utils/validation';
 
 export default function Signup() {
-  const { signup, login } = useAuth();
+  const { user, ready, signup, login } = useAuth();
   const navigate = useNavigate();
 
   const [name, setName] = useState('');
@@ -15,15 +18,21 @@ export default function Signup() {
   const [formError, setFormError] = useState('');
   const [loading, setLoading] = useState(false);
 
+  if (!ready && getToken()) {
+    return <LoadingState label="Restoring session…" />;
+  }
+  if (ready && user && getToken()) {
+    return <Navigate to="/" replace />;
+  }
+
   function validate() {
     const e = {};
     if (!name.trim()) e.name = 'Name is required.';
     if (!email.trim()) e.email = 'Email is required.';
     else if (!/^\S+@\S+\.\S+$/.test(email.trim()))
       e.email = 'Enter a valid email address.';
-    if (!password) e.password = 'Password is required.';
-    else if (password.length < 8)
-      e.password = 'Password must be at least 8 characters.';
+    const passwordError = validateSignupPassword(password);
+    if (passwordError) e.password = passwordError;
     if (confirm !== password) e.confirm = 'Passwords do not match.';
     setErrors(e);
     return Object.keys(e).length === 0;
@@ -121,7 +130,8 @@ export default function Signup() {
                 type="password"
                 autoComplete="new-password"
                 className={`input${errors.password ? ' input-error' : ''}`}
-                placeholder="Minimum 8 characters"
+                placeholder="8+ chars with letters and numbers"
+                maxLength={100}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />

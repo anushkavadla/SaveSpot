@@ -6,8 +6,8 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { getToken, setToken } from '../api/client';
-import { authService, parkingSessionService, vehicleService } from '../api/services';
+import { getToken, setToken, setUnauthorizedHandler } from '../api/client';
+import { authService, parkingSessionService, userService } from '../api/services';
 
 const AuthContext = createContext(null);
 
@@ -15,7 +15,14 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [ready, setReady] = useState(false);
 
-  // Restore session: a stored token is valid if it can reach a protected endpoint.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  // Restore session using /api/users/me so id, name, email, and role survive reload.
   useEffect(() => {
     let cancelled = false;
     async function restore() {
@@ -24,10 +31,19 @@ export function AuthProvider({ children }) {
         return;
       }
       try {
-        const vehicles = await vehicleService.list();
+        const me = await userService.me();
         if (!cancelled) {
-          const email = parseEmail(getToken());
-          setUser({ email, vehicles });
+          if (me) {
+            setUser({
+              id: me.id ?? null,
+              name: me.name ?? null,
+              email: me.email ?? parseEmail(getToken()),
+              role: me.role ?? 'USER',
+            });
+          } else {
+            setToken(null);
+            setUser(null);
+          }
         }
       } catch {
         setToken(null);

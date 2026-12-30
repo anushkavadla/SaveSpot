@@ -22,6 +22,7 @@ import {
   groupSlotsByLevel,
   levelStats,
   levelTag,
+  resolveLevelSelectedSlotId,
 } from '../utils/levels';
 
 const ParkingScene = lazy(() => import('../components/ParkingScene'));
@@ -40,7 +41,7 @@ export default function Home() {
   const [selectedId, setSelectedId] = useState(null);
   const [vehicleId, setVehicleId] = useState('');
   const [checkingIn, setCheckingIn] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(null);
   const [level, setLevel] = useState('P1');
   const [levels, setLevels] = useState([]);
   const [availability, setAvailability] = useState(null);
@@ -117,10 +118,17 @@ export default function Home() {
       ? slotFitsVehicle(selected.size, chosenVehicle.vehicleType)
       : true;
 
+  function handleLevelChange(nextLevel) {
+    setLevel(nextLevel);
+    setNotice(null);
+    const nextSlots = grouped[nextLevel] ?? [];
+    setSelectedId((prev) => resolveLevelSelectedSlotId(nextSlots, prev));
+  }
+
   async function checkIn() {
     if (!chosenVehicle || !selected) return;
     setCheckingIn(true);
-    setNotice('');
+    setNotice(null);
     try {
       const s = await parkingSessionService.checkIn(
         chosenVehicle.id,
@@ -129,9 +137,14 @@ export default function Home() {
       setSession(s);
       const fresh = await parkingSlotService.byLot(LOT_ID);
       setSlots(fresh);
-      setNotice(`Checked in to ${selected.slotNumber}. Enjoy your stay.`);
+      const freshGrouped = groupSlotsByLevel(fresh);
+      setSelectedId(resolveLevelSelectedSlotId(freshGrouped[level], null));
+      setNotice({
+        type: 'success',
+        text: `Checked in to ${selected.slotNumber}. Enjoy your stay.`,
+      });
     } catch (err) {
-      setNotice(err.message || 'Check-in failed.');
+      setNotice({ type: 'error', text: err.message || 'Check-in failed.' });
     } finally {
       setCheckingIn(false);
     }
@@ -295,7 +308,13 @@ export default function Home() {
                 </Button>
               </div>
               {notice && (
-                <p style={{ fontSize: 13.5, fontWeight: 600 }}>{notice}</p>
+                <div
+                  className={notice.type === 'success' ? 'form-success' : 'form-error'}
+                  role={notice.type === 'error' ? 'alert' : 'status'}
+                  style={{ marginBottom: 0 }}
+                >
+                  {notice.text}
+                </div>
               )}
             </>
           )}
@@ -305,7 +324,7 @@ export default function Home() {
           <div className="scene-toolbar">
             <ParkingLevelSelector
               value={level}
-              onChange={setLevel}
+              onChange={handleLevelChange}
               stats={levelCounts}
               levels={levels}
             />

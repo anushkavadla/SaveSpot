@@ -4,11 +4,11 @@ import { useAuth } from '../auth/AuthContext';
 import LoadingState from '../components/LoadingState';
 
 export default function ProtectedRoute({ children }) {
-  const { ready } = useAuth();
+  const { user, ready } = useAuth();
   const location = useLocation();
 
   if (!ready) return <LoadingState label="Restoring session…" />;
-  if (!getToken()) {
+  if (!user || !getToken()) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   }
   return children;

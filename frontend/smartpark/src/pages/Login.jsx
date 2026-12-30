@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { getToken } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import Button from '../components/Button';
+import LoadingState from '../components/LoadingState';
 
 export default function Login() {
-  const { login } = useAuth();
+  const { user, ready, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const from = location.state?.from ?? '/';
@@ -14,6 +16,13 @@ export default function Login() {
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  if (!ready && getToken()) {
+    return <LoadingState label="Restoring session…" />;
+  }
+  if (ready && user && getToken()) {
+    return <Navigate to={from} replace />;
+  }
 
   function validate() {
     const e = {};

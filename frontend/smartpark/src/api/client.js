@@ -23,6 +23,12 @@ if (!BASE_URL && import.meta.env?.PROD) {
   console.error(MISSING_API_URL_ERROR);
 }
 
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === 'function' ? handler : null;
+}
+
 export function getToken() {
   try {
     return localStorage.getItem(TOKEN_KEY);
@@ -53,9 +59,13 @@ async function request(path, { method = 'GET', body, auth = true } = {}) {
   }
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const headers = { 'Content-Type': 'application/json' };
+  let sentToken = null;
   if (auth) {
     const token = getToken();
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+      sentToken = token;
+    }
   }
   const res = await fetch(`${BASE_URL}${normalizedPath}`, {
     method,
@@ -70,6 +80,10 @@ async function request(path, { method = 'GET', body, auth = true } = {}) {
     } catch {
       data = text;
     }
+  }
+  if (res.status === 401 && auth && sentToken && getToken() === sentToken) {
+    setToken(null);
+    unauthorizedHandler?.();
   }
   if (!res.ok) {
     const message =

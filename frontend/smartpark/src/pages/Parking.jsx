@@ -45,7 +45,7 @@ export default function Parking() {
   const [selectedId, setSelectedId] = useState(null);
   const [vehicleId, setVehicleId] = useState('');
   const [checkingIn, setCheckingIn] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(null);
   const [level, setLevel] = useState('P1');
   const [prefLevel, setPrefLevel] = useState('ANY');
   const [levels, setLevels] = useState([]);
@@ -123,12 +123,15 @@ export default function Parking() {
   // if the request fails, and check-in is always re-validated by the
   // server, so the frontend can never approve an invalid bay alone.
   async function findParking() {
-    setNotice('');
+    setNotice(null);
     const applyHit = (slot) => {
       const lv = getSlotLevel(slot);
       setLevel(lv);
       setSelectedId(slot.id);
-      setNotice(`Best bay: ${levelTag(slot.slotNumber, lv)} (${slot.size}).`);
+      setNotice({
+        type: 'success',
+        text: `Best bay: ${levelTag(slot.slotNumber, lv)} (${slot.size}).`,
+      });
     };
     try {
       const slot = await parkingSlotService.find(
@@ -143,7 +146,10 @@ export default function Parking() {
     } catch (err) {
       const hit = findCompatibleBay(grouped, chosenVehicle?.vehicleType, prefLevel);
       if (!hit) {
-        setNotice(err?.message || 'No compatible bay available. Try another level.');
+        setNotice({
+          type: 'error',
+          text: err?.message || 'No compatible bay available. Try another level.',
+        });
         return;
       }
       applyHit(hit.slot);
@@ -153,13 +159,13 @@ export default function Parking() {
   async function checkIn() {
     if (!chosenVehicle || !selected) return;
     setCheckingIn(true);
-    setNotice('');
+    setNotice(null);
     try {
       const s = await parkingSessionService.checkIn(chosenVehicle.id, selected.id);
       setSession(s);
       navigate('/active');
     } catch (err) {
-      setNotice(err.message || 'Check-in failed.');
+      setNotice({ type: 'error', text: err.message || 'Check-in failed.' });
     } finally {
       setCheckingIn(false);
     }
@@ -232,7 +238,7 @@ export default function Parking() {
                 activeSlotId={session?.parkingSlot?.id ?? null}
                 onSelect={(s) => {
                   setSelectedId(s.id);
-                  setNotice('');
+                  setNotice(null);
                 }}
                 height={520}
                 level={level}
@@ -309,7 +315,7 @@ export default function Parking() {
                     disabled={st !== 'AVAILABLE'}
                     onClick={() => {
                       setSelectedId(s.id);
-                      setNotice('');
+                      setNotice(null);
                     }}
                     className={[
                       'slot-chip',
@@ -408,7 +414,14 @@ export default function Parking() {
                     Pick a {chosenVehicle ? chosenVehicle.vehicleType === 'CAR' ? 'MEDIUM' : chosenVehicle.vehicleType === 'TWO_WHEELER' ? 'SMALL' : 'LARGE' : ''} bay.
                   </div>
                 )}
-                {notice && <div className="form-error">{notice}</div>}
+                {notice && (
+                  <div
+                    className={notice.type === 'success' ? 'form-success' : 'form-error'}
+                    role={notice.type === 'error' ? 'alert' : 'status'}
+                  >
+                    {notice.text}
+                  </div>
+                )}
                 <Button
                   block
                   size="lg"

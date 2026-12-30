@@ -19,7 +19,7 @@ export default function Vehicles() {
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(null);
 
   async function load() {
     setError('');
@@ -68,7 +68,10 @@ export default function Vehicles() {
       if (modal === 'add') await vehicleService.create(payload);
       else await vehicleService.update(modal.id, payload);
       setModal(null);
-      setNotice(modal === 'add' ? 'Vehicle added.' : 'Vehicle updated.');
+      setNotice({
+        type: 'success',
+        text: modal === 'add' ? 'Vehicle added.' : 'Vehicle updated.',
+      });
       await load();
     } catch (err) {
       setFormError(err.message || 'Save failed.');
@@ -80,13 +83,13 @@ export default function Vehicles() {
   async function remove(v) {
     if (!window.confirm(`Delete vehicle ${v.vehicleNumber}?`)) return;
     setDeletingId(v.id);
-    setNotice('');
+    setNotice(null);
     try {
       await vehicleService.remove(v.id);
-      setNotice('Vehicle deleted.');
+      setNotice({ type: 'success', text: 'Vehicle deleted.' });
       await load();
     } catch (err) {
-      setNotice(err.message || 'Delete failed.');
+      setNotice({ type: 'error', text: err.message || 'Delete failed.' });
     } finally {
       setDeletingId(null);
     }
@@ -121,7 +124,14 @@ export default function Vehicles() {
         <Button onClick={openAdd}>+ Add vehicle</Button>
       </div>
 
-      {notice && <div className="form-success">{notice}</div>}
+      {notice && (
+        <div
+          className={notice.type === 'success' ? 'form-success' : 'form-error'}
+          role={notice.type === 'error' ? 'alert' : 'status'}
+        >
+          {notice.text}
+        </div>
+      )}
 
       {vehicles.length === 0 ? (
         <div className="card">
