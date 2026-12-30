@@ -158,4 +158,39 @@ describe('API client base URL & 401 handling', () => {
     assert.equal(getToken(), 'new.jwt.token');
     assert.equal(calls, 0);
   });
+
+  it('sends checkout payment payload to check-out endpoint and surfaces backend error messages', async () => {
+    setToken('active.jwt.token');
+    let seenUrl = '';
+    let seenInit = null;
+
+    globalThis.fetch = async (url, init) => {
+      seenUrl = url;
+      seenInit = init;
+      return new Response(
+        JSON.stringify({ id: 42, status: 'COMPLETED', paymentStatus: 'PAID', paymentMethod: 'UPI' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const completed = await api.post('/api/parking-sessions/42/check-out', {
+      paymentMethod: 'UPI',
+    });
+    assert.equal(completed.paymentStatus, 'PAID');
+    assert.match(seenUrl, /\/api\/parking-sessions\/42\/check-out$/);
+    assert.equal(seenInit.method, 'POST');
+    assert.equal(seenInit.headers.Authorization, 'Bearer active.jwt.token');
+    assert.equal(seenInit.body, JSON.stringify({ paymentMethod: 'UPI' }));
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'Payment method is required (UPI, CARD or CASH)' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    await assert.rejects(
+      () => api.post('/api/parking-sessions/42/check-out', {}),
+      (err) => err instanceof ApiError && err.status === 400 && /Payment method/i.test(err.message),
+    );
+  });
 });
