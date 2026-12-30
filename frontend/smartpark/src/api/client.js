@@ -1,9 +1,27 @@
-/* Centralized API client for the verified Spring Boot backend.
-   Base URL defaults to http://localhost:4040 (server.port=4040).
-   Override with VITE_API_URL for other environments. */
+/* Centralized API client for the Spring Boot backend.
+   In development, missing/empty VITE_API_URL falls back to http://localhost:4040.
+   In production builds, VITE_API_URL is required (no localhost fallback). */
 
-const BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:4040';
 const TOKEN_KEY = 'smartpark_token';
+const DEV_FALLBACK_API_URL = import.meta.env?.PROD
+  ? ''
+  : 'http://localhost:4040';
+const MISSING_API_URL_ERROR =
+  'Configuration error: VITE_API_URL is not configured. Set VITE_API_URL in your deployment environment variables and rebuild.';
+
+export function resolveApiBaseUrl(env = import.meta.env) {
+  const raw =
+    typeof env?.VITE_API_URL === 'string' ? env.VITE_API_URL.trim() : '';
+  const normalized = raw.replace(/\/+$/, '');
+  if (normalized) return normalized;
+  if (env?.PROD) return '';
+  return DEV_FALLBACK_API_URL;
+}
+
+const BASE_URL = resolveApiBaseUrl();
+if (!BASE_URL && import.meta.env?.PROD) {
+  console.error(MISSING_API_URL_ERROR);
+}
 
 export function getToken() {
   try {
@@ -30,12 +48,16 @@ export class ApiError extends Error {
 }
 
 async function request(path, { method = 'GET', body, auth = true } = {}) {
+  if (!BASE_URL) {
+    throw new ApiError(0, MISSING_API_URL_ERROR);
+  }
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const headers = { 'Content-Type': 'application/json' };
   if (auth) {
     const token = getToken();
     if (token) headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(`${BASE_URL}${normalizedPath}`, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
