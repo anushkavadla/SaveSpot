@@ -14,6 +14,7 @@ import com.example.parking.model.ParkingSession;
 import com.example.parking.model.ParkingSlot;
 import com.example.parking.model.User;
 import com.example.parking.model.Vehicle;
+import com.example.parking.repository.ParkingLotRepository;
 import com.example.parking.repository.ParkingSessionRepository;
 import com.example.parking.repository.ParkingSlotRepository;
 import com.example.parking.repository.UserRepository;
@@ -25,6 +26,8 @@ public class ParkingSessionService {
     private final ParkingSessionRepository parkingSessionRepository;
     private final VehicleRepository vehicleRepository;
     private final ParkingSlotRepository parkingSlotRepository;
+    private final ParkingLotRepository parkingLotRepository;
+    private final ParkingSlotService parkingSlotService;
     private final UserRepository userRepository;
     private final ReservationService reservationService;
 
@@ -32,12 +35,16 @@ public class ParkingSessionService {
             ParkingSessionRepository parkingSessionRepository,
             VehicleRepository vehicleRepository,
             ParkingSlotRepository parkingSlotRepository,
+            ParkingLotRepository parkingLotRepository,
+            ParkingSlotService parkingSlotService,
             UserRepository userRepository,
             ReservationService reservationService) {
 
         this.parkingSessionRepository = parkingSessionRepository;
         this.vehicleRepository = vehicleRepository;
         this.parkingSlotRepository = parkingSlotRepository;
+        this.parkingLotRepository = parkingLotRepository;
+        this.parkingSlotService = parkingSlotService;
         this.userRepository = userRepository;
         this.reservationService = reservationService;
     }
@@ -55,7 +62,8 @@ public class ParkingSessionService {
                 .orElseThrow(() ->
                         new RuntimeException("User not found"));
 
-        Vehicle vehicle = vehicleRepository.findById(
+        // Lock hierarchy: Vehicle -> ParkingLot -> ParkingSlot.
+        Vehicle vehicle = vehicleRepository.findByIdForUpdate(
                 request.getVehicleId())
                 .orElseThrow(() ->
                         new RuntimeException("Vehicle not found"));
@@ -67,7 +75,7 @@ public class ParkingSessionService {
         }
 
         if (!parkingSessionRepository
-                .findByVehicleIdAndStatus(
+                .findByVehicleIdAndStatusForUpdate(
                         vehicle.getId(), "ACTIVE")
                 .isEmpty()) {
 
@@ -75,13 +83,31 @@ public class ParkingSessionService {
                     "Vehicle already has an active parking session");
         }
 
-        ParkingSlot slot = parkingSlotRepository.findById(
+        Long lotId = parkingSlotRepository
+                .findParkingLotIdById(request.getParkingSlotId())
+                .orElseThrow(() ->
+                        new RuntimeException(
+                                "Parking slot not found"));
+
+        ParkingLot parkingLot = parkingLotRepository.findByIdForUpdate(lotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking lot not found"));
+
+        if (!Boolean.TRUE.equals(parkingLot.getActive())) {
+
+            throw new RuntimeException(
+                    "Parking lot is not active");
+        }
+
+        ParkingSlot slot = parkingSlotRepository.findByIdForUpdate(
                 request.getParkingSlotId())
                 .orElseThrow(() ->
                         new RuntimeException(
                                 "Parking slot not found"));
 
-        if (!"AVAILABLE".equals(slot.getStatus())) {
+        boolean wasAvailable = "AVAILABLE".equals(slot.getStatus());
+
+        if (!wasAvailable) {
 
             if ("RESERVED".equals(slot.getStatus())) {
                 // The bay is held: only the owner of a live CONFIRMED
@@ -93,28 +119,8 @@ public class ParkingSessionService {
             }
         }
 
-        String requiredSize;
-
-        if ("TWO_WHEELER".equalsIgnoreCase(
-                vehicle.getVehicleType())) {
-
-            requiredSize = "SMALL";
-
-        } else if ("CAR".equalsIgnoreCase(
-                vehicle.getVehicleType())) {
-
-            requiredSize = "MEDIUM";
-
-        } else if ("HEAVY_VEHICLE".equalsIgnoreCase(
-                vehicle.getVehicleType())) {
-
-            requiredSize = "LARGE";
-
-        } else {
-
-            throw new RuntimeException(
-                    "Unsupported vehicle type");
-        }
+        String requiredSize =
+                ParkingSlotService.requiredSizeFor(vehicle.getVehicleType());
 
         if (!requiredSize.equalsIgnoreCase(
                 slot.getSize())) {
@@ -123,17 +129,9 @@ public class ParkingSessionService {
                     "Vehicle cannot use this slot size");
         }
 
-        ParkingLot parkingLot =
-                slot.getParkingLot();
-
-        if (!parkingLot.getActive()) {
-
-            throw new RuntimeException(
-                    "Parking lot is not active");
-        }
-
-        if (parkingLot.getAvailableSlots() == null
-                || parkingLot.getAvailableSlots() <= 0) {
+        if (wasAvailable
+                && (parkingLot.getAvailableSlots() == null
+                        || parkingLot.getAvailableSlots() <= 0)) {
 
             throw new RuntimeException(
                     "No available slots in this parking lot");
@@ -142,26 +140,23 @@ public class ParkingSessionService {
         ParkingSession session =
                 new ParkingSession();
 
+        LocalDateTime now = LocalDateTime.now();
+
         session.setVehicle(vehicle);
         session.setParkingSlot(slot);
-        session.setCheckInTime(
-                LocalDateTime.now());
+        session.setCheckInTime(now);
 
         session.setFee(BigDecimal.ZERO);
         session.setStatus("ACTIVE");
         session.setPaymentStatus("PENDING");
 
+        String previousStatus = slot.getStatus();
         slot.setStatus("OCCUPIED");
-        slot.setUpdatedAt(
-                LocalDateTime.now());
+        slot.setUpdatedAt(now);
 
-        parkingLot.setAvailableSlots(
-                parkingLot.getAvailableSlots() - 1);
-
-        parkingLot.setUpdatedAt(
-                LocalDateTime.now());
-
-        parkingSlotRepository.save(slot);
+        parkingSlotRepository.saveAndFlush(slot);
+        parkingSlotService.applyAvailableDelta(
+                parkingLot, previousStatus, "OCCUPIED");
 
         return parkingSessionRepository.save(session);
     }
@@ -181,17 +176,37 @@ public class ParkingSessionService {
                         new RuntimeException(
                                 "User not found"));
 
+        // Resolve scalar lock targets BEFORE loading entities into Hibernate L1
+        // cache so concurrent check-out or status changes cannot read stale state.
+        List<Object[]> targets = parkingSessionRepository.findTargetIdsById(sessionId);
+        if (targets.isEmpty()) {
+            throw new RuntimeException("Parking session not found");
+        }
+        Long vehicleId = (Long) targets.get(0)[0];
+        Long lotId = (Long) targets.get(0)[1];
+        Long slotId = (Long) targets.get(0)[2];
+
+        // Lock hierarchy: Vehicle -> ParkingLot -> ParkingSlot -> ParkingSession.
+        Vehicle vehicle = vehicleRepository.findByIdForUpdate(vehicleId)
+                .orElseThrow(() ->
+                        new RuntimeException("Vehicle not found"));
+
+        ParkingLot parkingLot = parkingLotRepository.findByIdForUpdate(lotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking lot not found"));
+
+        ParkingSlot slot = parkingSlotRepository.findByIdForUpdate(slotId)
+                .orElseThrow(() ->
+                        new RuntimeException(
+                                "Parking slot not found"));
+
         ParkingSession session =
-                parkingSessionRepository.findById(
-                        sessionId)
+                parkingSessionRepository.findByIdForUpdate(sessionId)
                         .orElseThrow(() ->
                                 new RuntimeException(
                                         "Parking session not found"));
 
-        if (!session.getVehicle()
-                .getUser()
-                .getId()
-                .equals(user.getId())) {
+        if (!vehicle.getUser().getId().equals(user.getId())) {
 
             throw new RuntimeException(
                     "You are not allowed to check out this vehicle");
@@ -232,62 +247,13 @@ public class ParkingSessionService {
                 checkOutTime);
 
         // =========================
-        // CALCULATE PARKING TIME
+        // CALCULATE PARKING TIME & FEE
         // =========================
 
-        long minutes = Duration.between(
+        BigDecimal fee = calculateFee(
                 session.getCheckInTime(),
-                checkOutTime)
-                .toMinutes();
-
-        long hours =
-                (minutes + 59) / 60;
-
-        if (hours < 1) {
-            hours = 1;
-        }
-
-        // =========================
-        // DETERMINE HOURLY RATE
-        // =========================
-
-        String vehicleType =
-                session.getVehicle()
-                        .getVehicleType();
-
-        BigDecimal hourlyRate;
-
-        if ("TWO_WHEELER".equalsIgnoreCase(
-                vehicleType)) {
-
-            hourlyRate =
-                    BigDecimal.valueOf(10);
-
-        } else if ("CAR".equalsIgnoreCase(
-                vehicleType)) {
-
-            hourlyRate =
-                    BigDecimal.valueOf(20);
-
-        } else if ("HEAVY_VEHICLE".equalsIgnoreCase(
-                vehicleType)) {
-
-            hourlyRate =
-                    BigDecimal.valueOf(40);
-
-        } else {
-
-            throw new RuntimeException(
-                    "Unsupported vehicle type");
-        }
-
-        // =========================
-        // CALCULATE FINAL FEE
-        // =========================
-
-        BigDecimal fee =
-                hourlyRate.multiply(
-                        BigDecimal.valueOf(hours));
+                checkOutTime,
+                vehicle.getVehicleType());
 
         session.setFee(fee);
         session.setStatus("COMPLETED");
@@ -301,33 +267,57 @@ public class ParkingSessionService {
         // FREE PARKING SLOT
         // =========================
 
-        ParkingSlot slot =
-                session.getParkingSlot();
-
+        String previousStatus = slot.getStatus();
         slot.setStatus("AVAILABLE");
         slot.setUpdatedAt(checkOutTime);
 
         // Close the linked reservation hold, if the session started
         // from one. Best-effort: never breaks the checkout flow.
         reservationService.completeForSession(
-                session.getVehicle(), slot);
+                vehicle, slot);
 
-        // =========================
-        // UPDATE PARKING LOT
-        // =========================
-
-        ParkingLot parkingLot =
-                slot.getParkingLot();
-
-        parkingLot.setAvailableSlots(
-                parkingLot.getAvailableSlots() + 1);
-
-        parkingLot.setUpdatedAt(
-                checkOutTime);
-
-        parkingSlotRepository.save(slot);
+        parkingSlotRepository.saveAndFlush(slot);
+        parkingSlotService.applyAvailableDelta(
+                parkingLot, previousStatus, "AVAILABLE");
 
         return parkingSessionRepository.save(session);
+    }
+
+    /**
+     * Authoritative billable hours: ceiling on elapsed milliseconds (matching
+     * the frontend timer estimator), with a minimum of 1 billable hour.
+     */
+    public static long calculateBillableHours(
+            LocalDateTime checkInTime,
+            LocalDateTime checkOutTime) {
+
+        long millis = Math.max(
+                0L,
+                Duration.between(checkInTime, checkOutTime).toMillis());
+        long hours = (millis + 3_599_999L) / 3_600_000L;
+        return Math.max(1L, hours);
+    }
+
+    public static BigDecimal hourlyRateFor(String vehicleType) {
+        if ("TWO_WHEELER".equalsIgnoreCase(vehicleType)) {
+            return BigDecimal.valueOf(10);
+        }
+        if ("CAR".equalsIgnoreCase(vehicleType)) {
+            return BigDecimal.valueOf(20);
+        }
+        if ("HEAVY_VEHICLE".equalsIgnoreCase(vehicleType)) {
+            return BigDecimal.valueOf(40);
+        }
+        throw new RuntimeException("Unsupported vehicle type");
+    }
+
+    public static BigDecimal calculateFee(
+            LocalDateTime checkInTime,
+            LocalDateTime checkOutTime,
+            String vehicleType) {
+
+        long hours = calculateBillableHours(checkInTime, checkOutTime);
+        return hourlyRateFor(vehicleType).multiply(BigDecimal.valueOf(hours));
     }
 
     private String newPaymentReference() {

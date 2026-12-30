@@ -8,15 +8,19 @@ import java.util.Map;
 import java.util.List;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.example.parking.dto.AvailabilityResponse;
 import com.example.parking.dto.ParkingSlotRequest;
 import com.example.parking.model.ParkingLevel;
 import com.example.parking.model.ParkingLot;
 import com.example.parking.model.ParkingSlot;
+import com.example.parking.model.Reservation;
 import com.example.parking.repository.ParkingLevelRepository;
 import com.example.parking.repository.ParkingLotRepository;
+import com.example.parking.repository.ParkingSessionRepository;
 import com.example.parking.repository.ParkingSlotRepository;
+import com.example.parking.repository.ReservationRepository;
 
 @Service
 public class ParkingSlotService {
@@ -24,20 +28,27 @@ public class ParkingSlotService {
     private final ParkingSlotRepository parkingSlotRepository;
     private final ParkingLotRepository parkingLotRepository;
     private final ParkingLevelRepository parkingLevelRepository;
+    private final ParkingSessionRepository parkingSessionRepository;
+    private final ReservationRepository reservationRepository;
     private final UserRoleService userRoleService;
 
     public ParkingSlotService(
             ParkingSlotRepository parkingSlotRepository,
             ParkingLotRepository parkingLotRepository,
             ParkingLevelRepository parkingLevelRepository,
+            ParkingSessionRepository parkingSessionRepository,
+            ReservationRepository reservationRepository,
             UserRoleService userRoleService) {
 
         this.parkingSlotRepository = parkingSlotRepository;
         this.parkingLotRepository = parkingLotRepository;
         this.parkingLevelRepository = parkingLevelRepository;
+        this.parkingSessionRepository = parkingSessionRepository;
+        this.reservationRepository = reservationRepository;
         this.userRoleService = userRoleService;
     }
 
+    @Transactional
     public ParkingSlot createSlot(
             Long parkingLotId,
             ParkingSlotRequest request,
@@ -46,7 +57,7 @@ public class ParkingSlotService {
         userRoleService.requireAdmin(email);
 
         ParkingLot parkingLot =
-                parkingLotRepository.findById(parkingLotId)
+                parkingLotRepository.findByIdForUpdate(parkingLotId)
                         .orElseThrow(() ->
                                 new RuntimeException(
                                         "Parking lot not found"));
@@ -73,7 +84,9 @@ public class ParkingSlotService {
         slot.setCreatedAt(now);
         slot.setUpdatedAt(now);
 
-        return parkingSlotRepository.save(slot);
+        ParkingSlot saved = parkingSlotRepository.saveAndFlush(slot);
+        syncLotCounters(parkingLot);
+        return saved;
     }
 
     public List<ParkingSlot> getSlotsByParkingLot(
@@ -92,12 +105,13 @@ public class ParkingSlotService {
                         "AVAILABLE");
     }
 
+    @Transactional
     public void generateSlots(Long parkingLotId, String email) {
 
         userRoleService.requireAdmin(email);
 
         ParkingLot parkingLot =
-                parkingLotRepository.findById(parkingLotId)
+                parkingLotRepository.findByIdForUpdate(parkingLotId)
                         .orElseThrow(() ->
                                 new RuntimeException(
                                         "Parking lot not found"));
@@ -135,6 +149,9 @@ public class ParkingSlotService {
 
             parkingSlotRepository.save(slot);
         }
+
+        parkingSlotRepository.flush();
+        syncLotCounters(parkingLot);
     }
 
     // =========================
@@ -265,6 +282,7 @@ public class ParkingSlotService {
 
     // Admin operations on individual bays (block a bay for maintenance,
     // hold it as reserved, or return it to service).
+    @Transactional
     public ParkingSlot updateSlotStatus(
             Long slotId,
             String status,
@@ -280,18 +298,119 @@ public class ParkingSlotService {
             throw new RuntimeException("Unsupported slot status");
         }
 
-        ParkingSlot slot = parkingSlotRepository.findById(slotId)
+        Long lotId = parkingSlotRepository.findParkingLotIdById(slotId)
                 .orElseThrow(() ->
                         new RuntimeException("Parking slot not found"));
 
-        if ("OCCUPIED".equals(slot.getStatus())) {
+        ParkingLot parkingLot = parkingLotRepository.findByIdForUpdate(lotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking lot not found"));
+
+        ParkingSlot slot = parkingSlotRepository.findByIdForUpdate(slotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking slot not found"));
+
+        if ("OCCUPIED".equals(slot.getStatus())
+                || !parkingSessionRepository
+                        .findByParkingSlotIdAndStatusForUpdate(
+                                slotId, "ACTIVE")
+                        .isEmpty()
+                || !reservationRepository
+                        .findByParkingSlotIdAndStatusForUpdate(
+                                slotId, "ACTIVE")
+                        .isEmpty()) {
             throw new RuntimeException(
                     "Occupied slots change only through check-out");
         }
 
-        slot.setStatus(target);
-        slot.setUpdatedAt(LocalDateTime.now());
+        LocalDateTime now = LocalDateTime.now();
+        List<Reservation> confirmedReservations = reservationRepository
+                .findByParkingSlotIdAndStatusForUpdate(slotId, "CONFIRMED");
+        boolean hasLiveReservation = confirmedReservations.stream()
+                .anyMatch(r -> r.getEndTime().isAfter(now));
+        if (hasLiveReservation && !"RESERVED".equals(target)) {
+            throw new RuntimeException(
+                    "Slot has a confirmed reservation; cancel the reservation before changing slot status");
+        }
+        for (Reservation r : confirmedReservations) {
+            if (!r.getEndTime().isAfter(now)) {
+                r.setStatus("EXPIRED");
+                r.setUpdatedAt(now);
+                reservationRepository.save(r);
+            }
+        }
 
-        return parkingSlotRepository.save(slot);
+        String previousStatus = slot.getStatus();
+        slot.setStatus(target);
+        slot.setUpdatedAt(now);
+
+        ParkingSlot saved = parkingSlotRepository.saveAndFlush(slot);
+        applyAvailableDelta(parkingLot, previousStatus, target);
+        return saved;
+    }
+
+    /**
+     * Updates availableSlots by the exact status transition delta on a
+     * PESSIMISTIC_WRITE-locked (lot, slot) pair. Using the locked transition
+     * avoids stale MVCC snapshot COUNT(*) reads under MySQL/TiDB REPEATABLE READ.
+     */
+    @Transactional
+    public void applyAvailableDelta(
+            ParkingLot lot,
+            String previousStatus,
+            String newStatus) {
+
+        boolean wasAvailable = "AVAILABLE".equals(previousStatus);
+        boolean isAvailable = "AVAILABLE".equals(newStatus);
+        if (wasAvailable == isAvailable) {
+            return;
+        }
+        applyAvailableDelta(lot, isAvailable ? 1 : -1);
+    }
+
+    @Transactional
+    public void applyAvailableDelta(ParkingLot lot, int delta) {
+        if (delta == 0) {
+            return;
+        }
+        if (lot.getAvailableSlots() == null) {
+            syncAvailableSlots(lot);
+            return;
+        }
+        int updated = Math.max(0, lot.getAvailableSlots() + delta);
+        if (lot.getTotalSlots() != null && lot.getTotalSlots() > 0) {
+            updated = Math.min(lot.getTotalSlots(), updated);
+        }
+        lot.setAvailableSlots(updated);
+        lot.setUpdatedAt(LocalDateTime.now());
+        parkingLotRepository.save(lot);
+    }
+
+    // Authoritatively derives availableSlots from locked slot rows using a
+    // locking current read so MySQL/TiDB REPEATABLE READ cannot read stale snapshots.
+    @Transactional
+    public void syncAvailableSlots(ParkingLot lot) {
+        long available = parkingSlotRepository
+                .findByParkingLotIdForUpdate(lot.getId())
+                .stream()
+                .filter(s -> "AVAILABLE".equals(s.getStatus()))
+                .count();
+        lot.setAvailableSlots((int) Math.max(0L, available));
+        lot.setUpdatedAt(LocalDateTime.now());
+        parkingLotRepository.save(lot);
+    }
+
+    @Transactional
+    public void syncLotCounters(ParkingLot lot) {
+        List<ParkingSlot> slots =
+                parkingSlotRepository.findByParkingLotIdForUpdate(lot.getId());
+        long total = slots.size();
+        long available = slots.stream()
+                .filter(s -> "AVAILABLE".equals(s.getStatus()))
+                .count();
+        lot.setTotalSlots((int) Math.max(0L, total));
+        lot.setAvailableSlots((int) Math.max(0L, available));
+        lot.setUpdatedAt(LocalDateTime.now());
+        parkingLotRepository.save(lot);
     }
 }

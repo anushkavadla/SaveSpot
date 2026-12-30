@@ -8,10 +8,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.example.parking.dto.ReservationRequest;
+import com.example.parking.model.ParkingLot;
 import com.example.parking.model.ParkingSlot;
 import com.example.parking.model.Reservation;
 import com.example.parking.model.User;
 import com.example.parking.model.Vehicle;
+import com.example.parking.repository.ParkingLotRepository;
 import com.example.parking.repository.ParkingSessionRepository;
 import com.example.parking.repository.ParkingSlotRepository;
 import com.example.parking.repository.ReservationRepository;
@@ -23,6 +25,8 @@ public class ReservationService {
 
     private final ReservationRepository reservationRepository;
     private final ParkingSlotRepository parkingSlotRepository;
+    private final ParkingLotRepository parkingLotRepository;
+    private final ParkingSlotService parkingSlotService;
     private final ParkingSessionRepository parkingSessionRepository;
     private final VehicleRepository vehicleRepository;
     private final UserRepository userRepository;
@@ -31,6 +35,8 @@ public class ReservationService {
     public ReservationService(
             ReservationRepository reservationRepository,
             ParkingSlotRepository parkingSlotRepository,
+            ParkingLotRepository parkingLotRepository,
+            ParkingSlotService parkingSlotService,
             ParkingSessionRepository parkingSessionRepository,
             VehicleRepository vehicleRepository,
             UserRepository userRepository,
@@ -38,6 +44,8 @@ public class ReservationService {
 
         this.reservationRepository = reservationRepository;
         this.parkingSlotRepository = parkingSlotRepository;
+        this.parkingLotRepository = parkingLotRepository;
+        this.parkingSlotService = parkingSlotService;
         this.parkingSessionRepository = parkingSessionRepository;
         this.vehicleRepository = vehicleRepository;
         this.userRepository = userRepository;
@@ -53,13 +61,12 @@ public class ReservationService {
             ReservationRequest request,
             String email) {
 
-        sweepExpired();
-
         User user = userRepository.findByEmail(email)
                 .orElseThrow(() ->
                         new RuntimeException("User not found"));
 
-        Vehicle vehicle = vehicleRepository.findById(
+        // Lock hierarchy: Vehicle -> ParkingLot -> ParkingSlot.
+        Vehicle vehicle = vehicleRepository.findByIdForUpdate(
                 request.getVehicleId())
                 .orElseThrow(() ->
                         new RuntimeException("Vehicle not found"));
@@ -84,14 +91,25 @@ public class ReservationService {
         }
 
         if (!parkingSessionRepository
-                .findByVehicleIdAndStatus(
+                .findByVehicleIdAndStatusForUpdate(
                         vehicle.getId(), "ACTIVE")
                 .isEmpty()) {
             throw new RuntimeException(
                     "Vehicle already has an active parking session");
         }
 
-        ParkingSlot slot = parkingSlotRepository.findById(
+        Long lotId = parkingSlotRepository
+                .findParkingLotIdById(request.getParkingSlotId())
+                .orElseThrow(() ->
+                        new RuntimeException("Parking slot not found"));
+
+        ParkingLot lot = parkingLotRepository.findByIdForUpdate(lotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking lot not found"));
+
+        sweepExpiredForLot(lot, now);
+
+        ParkingSlot slot = parkingSlotRepository.findByIdForUpdate(
                 request.getParkingSlotId())
                 .orElseThrow(() ->
                         new RuntimeException("Parking slot not found"));
@@ -128,9 +146,11 @@ public class ReservationService {
         reservation.setCreatedAt(now);
         reservation.setUpdatedAt(now);
 
+        String previousStatus = slot.getStatus();
         slot.setStatus("RESERVED");
         slot.setUpdatedAt(now);
-        parkingSlotRepository.save(slot);
+        parkingSlotRepository.saveAndFlush(slot);
+        parkingSlotService.applyAvailableDelta(lot, previousStatus, "RESERVED");
 
         return reservationRepository.save(reservation);
     }
@@ -148,9 +168,29 @@ public class ReservationService {
 
     @Transactional
     public Reservation cancelReservation(Long id, String email) {
-        sweepExpired();
+        // Resolve scalar lock targets BEFORE loading entities into Hibernate L1
+        // cache so concurrent check-in or double-cancel state changes are visible.
+        List<Object[]> targets = reservationRepository.findTargetIdsById(id);
+        if (targets.isEmpty()) {
+            throw new RuntimeException("Reservation not found");
+        }
+        Long vehicleId = (Long) targets.get(0)[0];
+        Long lotId = (Long) targets.get(0)[1];
+        Long slotId = (Long) targets.get(0)[2];
 
-        Reservation reservation = reservationRepository.findById(id)
+        // Global lock hierarchy: Vehicle -> ParkingLot -> ParkingSlot -> Reservation.
+        vehicleRepository.findByIdForUpdate(vehicleId)
+                .orElseThrow(() ->
+                        new RuntimeException("Vehicle not found"));
+
+        ParkingLot lot = parkingLotRepository.findByIdForUpdate(lotId)
+                .orElseThrow(() ->
+                        new RuntimeException("Parking lot not found"));
+
+        LocalDateTime now = LocalDateTime.now();
+        sweepExpiredForLot(lot, now);
+
+        Reservation reservation = reservationRepository.findByIdForUpdate(id)
                 .orElseThrow(() ->
                         new RuntimeException("Reservation not found"));
 
@@ -173,9 +213,10 @@ public class ReservationService {
         }
 
         reservation.setStatus("CANCELLED");
-        reservation.setUpdatedAt(LocalDateTime.now());
+        reservation.setUpdatedAt(now);
 
-        freeSlotIfReserved(reservation.getParkingSlot().getId());
+        int freed = freeSlotIfReserved(slotId, now);
+        parkingSlotService.applyAvailableDelta(lot, freed);
 
         return reservationRepository.save(reservation);
     }
@@ -195,7 +236,7 @@ public class ReservationService {
         LocalDateTime now = LocalDateTime.now();
 
         Reservation reservation = reservationRepository
-                .findByParkingSlotIdAndStatus(slot.getId(), "CONFIRMED")
+                .findByParkingSlotIdAndStatusForUpdate(slot.getId(), "CONFIRMED")
                 .stream()
                 .filter(r -> r.getVehicle().getId().equals(vehicle.getId()))
                 .filter(r -> r.getUser().getId().equals(user.getId()))
@@ -214,7 +255,7 @@ public class ReservationService {
     @Transactional
     public void completeForSession(Vehicle vehicle, ParkingSlot slot) {
         reservationRepository
-                .findByParkingSlotIdAndStatus(slot.getId(), "ACTIVE")
+                .findByParkingSlotIdAndStatusForUpdate(slot.getId(), "ACTIVE")
                 .stream()
                 .filter(r -> r.getVehicle().getId().equals(vehicle.getId()))
                 .findFirst()
@@ -229,29 +270,48 @@ public class ReservationService {
     // HELPERS
     // =========================
 
-    // Lazily expires past CONFIRMED holds (no scheduler needed) and
-    // returns their bays to AVAILABLE.
+    // Lazily expires past CONFIRMED holds via DB-level filtered queries and
+    // returns their bays to AVAILABLE, preserving ascending lot -> slot order.
     @Transactional
     public void sweepExpired() {
         LocalDateTime now = LocalDateTime.now();
-        for (Reservation r : reservationRepository.findByStatus("CONFIRMED")) {
-            if (!r.getEndTime().isAfter(now)) {
-                r.setStatus("EXPIRED");
-                r.setUpdatedAt(now);
-                reservationRepository.save(r);
-                freeSlotIfReserved(r.getParkingSlot().getId());
-            }
+        List<Long> lotIds =
+                reservationRepository.findLotIdsWithExpiredReservations(now);
+
+        for (Long lotId : lotIds) {
+            parkingLotRepository.findByIdForUpdate(lotId)
+                    .ifPresent(lot -> sweepExpiredForLot(lot, now));
         }
     }
 
-    private void freeSlotIfReserved(Long slotId) {
-        parkingSlotRepository.findById(slotId).ifPresent(slot -> {
+    private void sweepExpiredForLot(ParkingLot lot, LocalDateTime now) {
+        List<Reservation> expired = reservationRepository
+                .findExpiredByLotIdForUpdate(lot.getId(), now);
+
+        if (expired.isEmpty()) {
+            return;
+        }
+
+        int freed = 0;
+        for (Reservation r : expired) {
+            r.setStatus("EXPIRED");
+            r.setUpdatedAt(now);
+            reservationRepository.save(r);
+            freed += freeSlotIfReserved(r.getParkingSlot().getId(), now);
+        }
+        parkingSlotService.applyAvailableDelta(lot, freed);
+    }
+
+    private int freeSlotIfReserved(Long slotId, LocalDateTime now) {
+        return parkingSlotRepository.findByIdForUpdate(slotId).map(slot -> {
             if ("RESERVED".equals(slot.getStatus())) {
                 slot.setStatus("AVAILABLE");
-                slot.setUpdatedAt(LocalDateTime.now());
-                parkingSlotRepository.save(slot);
+                slot.setUpdatedAt(now);
+                parkingSlotRepository.saveAndFlush(slot);
+                return 1;
             }
-        });
+            return 0;
+        }).orElse(0);
     }
 
     private boolean overlapsLiveHold(
@@ -261,7 +321,7 @@ public class ReservationService {
             Long ignoreId) {
 
         return reservationRepository
-                .findByParkingSlotIdAndStatus(slotId, "CONFIRMED")
+                .findByParkingSlotIdAndStatusForUpdate(slotId, "CONFIRMED")
                 .stream()
                 .filter(r -> ignoreId == null || !r.getId().equals(ignoreId))
                 .anyMatch(r -> overlaps(
@@ -275,7 +335,7 @@ public class ReservationService {
             Long ignoreId) {
 
         return reservationRepository
-                .findByVehicleIdAndStatus(vehicleId, "CONFIRMED")
+                .findByVehicleIdAndStatusForUpdate(vehicleId, "CONFIRMED")
                 .stream()
                 .filter(r -> ignoreId == null || !r.getId().equals(ignoreId))
                 .anyMatch(r -> overlaps(
